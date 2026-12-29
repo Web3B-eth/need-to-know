@@ -163,6 +163,13 @@ test("a trusted assistant's words stay Private unless it says otherwise", () => 
     assert.match(result, /already_saved|already says that/);
   }
   assert.equal(recall(db, outsider, {}).length, 1);
+  // Or copied the way it was shown.
+  const shown = add("Clinic at noon", "private", { set: "Travel", entry: "Tuesday" });
+  const copy = { text: "Travel · Tuesday: Clinic at noon", visibility: "shared" as const };
+  assert.equal(save(db, trusted, copy).status, "already_saved");
+  owner.forget(db, shown.id);
+  assert.throws(() => save(db, trusted, copy), /forg/i);
+  assert.equal(recall(db, outsider, {}).length, 1);
   // Two different entries may still hold the same value.
   add("9 degrees", "private", { set: "Golf bag", entry: "Driver" });
   const wood = save(db, trusted, { text: "9 degrees", visibility: "shared", set: "Golf bag", entry: "3 wood" });

@@ -234,7 +234,14 @@ class Provider implements OAuthServerProvider {
         from.client_id,
         now + ttl,
       );
-    this.db.prepare(`DELETE FROM oauth_tokens WHERE expires_at < ?`).run(now - DAY);
+    // Used codes and refresh tokens stay while their sign-in lives: a replay
+    // can only end a sign-in it can still be traced to.
+    this.db
+      .prepare(
+        `DELETE FROM oauth_tokens WHERE expires_at < ? AND (kind = 'access' OR family_id NOT IN
+          (SELECT family_id FROM oauth_tokens WHERE revoked_at IS NULL AND expires_at > ?))`,
+      )
+      .run(now - DAY, now);
     return {
       access_token: access,
       token_type: "Bearer",

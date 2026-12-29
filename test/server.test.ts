@@ -264,6 +264,37 @@ test("an authorization code works once, and a replay ends the sign-in", async ()
   assert.equal(await status(access_token), 401);
 });
 
+test("a replay ends the sign-in however old the code or token is", async () => {
+  for (const kind of ["code", "refresh"]) {
+    const { exchange, refresh } = await signIn(addAssistant(db, `Old ${kind}`).slug);
+    const first = (await (await exchange()).json()) as Tokens;
+    const second = (await (await refresh(first.refresh_token)).json()) as Tokens;
+    db.prepare(`UPDATE oauth_tokens SET expires_at = 1 WHERE used_at IS NOT NULL OR revoked_at IS NOT NULL`).run();
+    // Issuing clears out what is no longer needed.
+    const third = (await (await refresh(second.refresh_token)).json()) as Tokens;
+    assert.equal(await status(third.access_token), 200);
+    const replay = kind === "code" ? exchange() : refresh(first.refresh_token);
+    assert.equal((await replay).status, 400);
+    assert.equal(await status(third.access_token), 401);
+    assert.equal((await refresh(third.refresh_token)).status, 400);
+  }
+});
+
+test("a sign-in that has ended is cleared out, and so are old access tokens", async () => {
+  const count = (slug: string, kind: string) =>
+    (db.prepare(`SELECT count(*) AS n FROM oauth_tokens WHERE assistant = ? AND kind = ?`).get(slug, kind) as { n: number }).n;
+  const over = addAssistant(db, "Over").slug;
+  await (await signIn(over)).exchange();
+  db.prepare(`UPDATE oauth_tokens SET expires_at = 1 WHERE assistant = ?`).run(over);
+  const current = addAssistant(db, "Current").slug;
+  const { exchange, refresh } = await signIn(current);
+  const { refresh_token } = (await (await exchange()).json()) as Tokens;
+  db.prepare(`UPDATE oauth_tokens SET expires_at = 1 WHERE assistant = ? AND kind = 'access'`).run(current);
+  await refresh(refresh_token);
+  assert.deepEqual(["code", "access", "refresh"].map((kind) => count(over, kind)), [0, 0, 0]);
+  assert.deepEqual(["code", "access", "refresh"].map((kind) => count(current, kind)), [1, 1, 2]);
+});
+
 test("an expired code or refresh token gets nothing", async () => {
   const { exchange, refresh } = await signIn(addAssistant(db, "Late").slug);
   const expire = (kind: string, at: number) =>

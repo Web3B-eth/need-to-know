@@ -100,10 +100,11 @@ export function describe(memory: Place & { text: string }) {
 
 /**
  * What makes two memories the same. An entry of a set, and a plain memory
- * that spells out the entry's name, say the same thing.
+ * that spells out the entry's name, say the same thing. So does one copied
+ * from how describe() shows it.
  */
-const factOf = ({ set_name, entry_name, text }: Place & { text: string }) =>
-  normalize([set_name, entry_name, text].filter(Boolean).join(": "));
+const factOf = (memory: Place & { text: string }) =>
+  normalize(describe(memory)).replaceAll(" · ", ": ");
 
 const fingerprint = (memory: Place & { text: string }) =>
   hashSecret(factOf(memory));
