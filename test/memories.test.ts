@@ -151,7 +151,24 @@ test("a trusted assistant's words stay Private unless it says otherwise", () => 
       /already says that/,
     );
   assert.deepEqual(recall(db, outsider, {}).map((m) => m.memory), ["Travel · Next stop: Oslo"]);
-  save(db, trusted, { text: "Bergen", visibility: "shared", ...place });
+  // Or under another label.
+  add("Seeing a therapist", "private");
+  for (const input of [place, { set: "Health", entry: "Note" }, { set: "Health" }]) {
+    let result;
+    try {
+      result = save(db, trusted, { text: "seeing a therapist.", visibility: "shared", ...input }).status;
+    } catch (error) {
+      result = (error as Error).message;
+    }
+    assert.match(result, /already_saved|already says that/);
+  }
+  assert.equal(recall(db, outsider, {}).length, 1);
+  // Two different entries may still hold the same value.
+  add("9 degrees", "private", { set: "Golf bag", entry: "Driver" });
+  const wood = save(db, trusted, { text: "9 degrees", visibility: "shared", set: "Golf bag", entry: "3 wood" });
+  assert.equal(wood.status, "saved");
+  owner.forget(db, wood.status === "saved" ? wood.memory.id : "");
+  save(db, trusted, { text: "Bergen", visibility: "shared", ...place, entry: "Next stop." });
   assert.deepEqual(recall(db, outsider, {}).map((m) => m.memory), ["Travel · Next stop: Bergen"]);
 });
 
@@ -162,6 +179,11 @@ test("a Private handover leaves the entry it lands on usable", () => {
   save(db, outsider, { text: "8 degrees", visibility: "private", ...place });
   assert.equal(owner.list(db).length, 2);
   assert.equal(save(db, trusted, { text: "10 degrees", ...place }).status, "updated");
+  // It can become the entry's value, and forgetting it sticks.
+  assert.equal(save(db, trusted, { text: "8 degrees", ...place }).status, "updated");
+  for (const memory of owner.list(db)) owner.forget(db, memory.id);
+  save(db, outsider, { text: "8 degrees", visibility: "private", ...place });
+  assert.deepEqual(owner.list(db), []);
 });
 
 test("a memory names whoever wrote its current words", () => {

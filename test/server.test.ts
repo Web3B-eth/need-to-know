@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { type AddressInfo, connect as openSocket } from "node:net";
-import { after, before, test } from "node:test";
+import { after, before, mock, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Server } from "node:http";
@@ -174,13 +174,11 @@ test("two assistants share a memory, and only the trusted one hears Private", as
 test("untrusting an assistant covers a request already on its way", async () => {
   const slug = addAssistant(db, "Slow").slug;
   setTrusted(db, slug, true);
-  const body = JSON.stringify({
-    jsonrpc: "2.0",
-    id: 1,
-    method: "tools/call",
-    params: { name: "list_memories", arguments: {} },
-  });
-  const send = async (whileWaiting: () => void) => {
+  const send = async (
+    whileWaiting: () => void,
+    params: object = { name: "list_memories", arguments: {} },
+  ) => {
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params });
     const socket = openSocket(Number(new URL(base).port), "127.0.0.1");
     let answer = "";
     socket.on("data", (data) => (answer += data));
@@ -198,9 +196,39 @@ test("untrusting an assistant covers a request already on its way", async () => 
   };
   assert.match(await send(() => {}), /penicillin/);
   assert.doesNotMatch(await send(() => setTrusted(db, slug, false)), /penicillin/);
+  // Nor may a save written for trusted assistants go to everyone.
+  setTrusted(db, slug, true);
+  const save = { name: "save_memory", arguments: { text: "Allergic to penicillin" } };
+  assert.match(await send(() => setTrusted(db, slug, false), save), /Nothing was done/);
+  assert.equal(owner.list(db).filter((m) => /penicillin/.test(m.text)).length, 1);
   setTrusted(db, slug, true);
   const removed = await send(() => removeAssistant(db, slug));
   assert.match(removed, /no longer connected/);
+});
+
+test("a full disk doesn't show which Private memories exist", async () => {
+  const { call } = await connect(createToken(db, addAssistant(db, "Prober").slug));
+  const log = mock.method(console, "error", () => {});
+  const pages = Number(db.prepare("PRAGMA page_count").get()!.page_count);
+  const free = "Free".repeat(100);
+  try {
+    // Fill what is left of the last pages, then allow no more.
+    db.exec(`PRAGMA max_page_count = ${pages}`);
+    let failed = false;
+    for (let i = 0; i < 200 && !failed; i++)
+      failed = "error" in (await call("save_memory", { text: `${free} ${i}` }));
+    assert.ok(failed);
+    const before = log.mock.callCount();
+    const known = await call("save_memory", { text: "Allergic to penicillin", visibility: "private" });
+    const unknown = await call("save_memory", { text: `${free} hidden`, visibility: "private" });
+    assert.deepEqual(unknown, known);
+    assert.equal(log.mock.callCount(), before + 1);
+    assert.ok(!log.mock.calls.some((c) => String(c.arguments[0]).includes("Free")));
+  } finally {
+    db.exec("PRAGMA max_page_count = 1000000");
+    log.mock.restore();
+  }
+  assert.equal((await call("save_memory", { text: "Room again" })).status, "saved");
 });
 
 test("the sign-in page can't be scripted or framed", async () => {
@@ -230,8 +258,22 @@ test("an authorization code works once, and a replay ends the sign-in", async ()
   const { exchange } = await signIn(addAssistant(db, "Replayed").slug);
   const { access_token } = (await (await exchange()).json()) as Tokens;
   assert.equal(await status(access_token), 200);
+  // Even once the code has expired.
+  db.prepare(`UPDATE oauth_tokens SET expires_at = 1 WHERE kind = 'code'`).run();
   assert.equal((await exchange()).status, 400);
   assert.equal(await status(access_token), 401);
+});
+
+test("an expired code or refresh token gets nothing", async () => {
+  const { exchange, refresh } = await signIn(addAssistant(db, "Late").slug);
+  const expire = (kind: string, at: number) =>
+    db.prepare(`UPDATE oauth_tokens SET expires_at = ? WHERE kind = ? AND used_at IS NULL`).run(at, kind);
+  expire("code", 1);
+  assert.equal((await exchange()).status, 400);
+  expire("code", Date.now() + 60_000);
+  const { refresh_token } = (await (await exchange()).json()) as Tokens;
+  expire("refresh", 1);
+  assert.equal((await refresh(refresh_token)).status, 400);
 });
 
 test("two exchanges at once: one wins, then the sign-in ends", async () => {
@@ -250,7 +292,7 @@ test("a full client list makes room without breaking a sign-in", async () => {
     waiting.client_id,
   );
   const filler = db.prepare(`INSERT INTO oauth_clients VALUES (?, '{}', ?)`);
-  for (let i = 0; i < 100; i++) filler.run(`filler-${i}`, 2);
+  for (let i = 0; i < 100; i++) filler.run(`filler-${i}`, Date.now());
   await openSignIn();
   const approved = await form("/oauth/approve", {
     request: waiting.request,

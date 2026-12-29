@@ -104,7 +104,7 @@ Some choices worth borrowing:
 
 - **One way in.** Every assistant read goes through a single `readable` function. Search ranks only what it returns, so hidden memories can't affect the order of visible ones.
 - **Test for sameness.** [One test](test/memories.test.ts) runs the same requests against a server with Private memories and one without, and requires identical answers.
-- **A save it can't check on.** A Shared-only assistant can hand over a Private memory ("keep this from the others"). It always gets the same receipt, even if that memory already existed.
+- **A save it can't check on.** A Shared-only assistant can hand over a Private memory ("keep this from the others"). It always gets the same receipt, even if that memory already existed or the server failed to store it. Failures go to the server's log.
 - **Check trust at the last moment.** Each request looks up its credential again in the same database transaction as the read, so untrusting an assistant also covers requests already on their way.
 
 Run the tests with `npm ci && npm test`.

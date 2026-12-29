@@ -56,23 +56,24 @@ function clean(value: string, max: number, what: string): string {
 
 function cleanPlace(set?: string | null, entry?: string | null): Place {
   if (entry && !set) throw new MemoryError("An entry needs a set name too.");
+  const name = (value: string, what: string) =>
+    trimEnding(clean(value, MAX_NAME, what));
   return {
-    set_name: set ? clean(set, MAX_NAME, "set name") : null,
-    entry_name: entry ? clean(entry, MAX_NAME, "entry name") : null,
+    set_name: set ? name(set, "set name") : null,
+    entry_name: entry ? name(entry, "entry name") : null,
   };
 }
+
+const trimEnding = (text: string) => text.replace(/(?<=\S)[\s.!?,;]+$/u, "");
 
 /**
  * Case, spacing and closing punctuation don't make a different memory. Other
  * symbols do: "C++" isn't "C#".
  */
 const normalize = (text: string) =>
-  text
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/\s+/g, " ")
-    .trim()
-    .replace(/(?<=\S)[\s.!?,;]+$/u, "");
+  trimEnding(
+    text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim(),
+  );
 
 const wordsOf = (text: string) =>
   text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
@@ -97,8 +98,15 @@ export function describe(memory: Place & { text: string }) {
   return place.length ? `${place.join(" · ")}: ${memory.text}` : memory.text;
 }
 
+/**
+ * What makes two memories the same. An entry of a set, and a plain memory
+ * that spells out the entry's name, say the same thing.
+ */
+const factOf = ({ set_name, entry_name, text }: Place & { text: string }) =>
+  normalize([set_name, entry_name, text].filter(Boolean).join(": "));
+
 const fingerprint = (memory: Place & { text: string }) =>
-  hashSecret(normalize(describe(memory)));
+  hashSecret(factOf(memory));
 
 // ---------------------------------------------------------------- reads
 
@@ -285,9 +293,27 @@ const inSlot = (place: Place) => (memory: Memory) =>
   same(memory.entry_name, place.entry_name);
 
 const saysTheSame = (memory: Place & { text: string }) => {
-  const words = normalize(describe(memory));
-  return (other: Memory) => normalize(describe(other)) === words;
+  const fact = factOf(memory);
+  return (other: Memory) => factOf(other) === fact;
 };
+
+/**
+ * A Private memory whose words this Shared one would repeat, under the same
+ * label or none. Two different entries may hold the same value.
+ */
+const privateSource = (
+  draft: Place & { text: string; visibility: Visibility },
+  visible: Memory[],
+) =>
+  draft.visibility === "shared"
+    ? visible.find(
+        (memory) =>
+          memory.visibility === "private" &&
+          (saysTheSame(draft)(memory) ||
+            (same(memory.text, draft.text) &&
+              !(memory.entry_name && draft.entry_name))),
+      )
+    : undefined;
 
 /** Checks the bare words too, so a forgotten fact can't return inside a set. */
 function wasForgotten(
@@ -340,7 +366,7 @@ export type SaveResult =
   | { status: "handed_over"; note: string };
 
 /** The one answer a Shared-only assistant ever gets for a Private save. */
-const HANDED_OVER: SaveResult = {
+export const HANDED_OVER: SaveResult = {
   status: "handed_over",
   note: "Passed on as a Private memory. You read only Shared memories, so you can't see it, change it or check on it. Don't send it again.",
 };
@@ -390,7 +416,8 @@ export function save(db: Db, writer: Assistant, input: SaveInput): SaveResult {
       });
 
     const draft = { text, ...place, visibility };
-    const repeat = visible.find(saysTheSame(draft));
+    const repeat =
+      privateSource(draft, visible) ?? visible.find(saysTheSame(draft));
     if (repeat) {
       noteReads(db, writer, [repeat]);
       return {
@@ -454,12 +481,10 @@ function change(
   );
   if (clash)
     throw new MemoryError(`That entry already exists as ${clash.id}. Change that one.`);
-  const repeat = visible.find(
-    (memory) => memory.id !== target.id && saysTheSame(next)(memory),
-  );
-  if (repeat)
+  const source = privateSource(next, visible);
+  if (source)
     throw new MemoryError(
-      `${repeat.id} already says that, so nothing was changed.${repeat.visibility !== target.visibility ? " Only the user can change who a memory is for." : ""}`,
+      `${source.id} already says that as a Private memory, so nothing was changed. Only the user can change who a memory is for.`,
     );
   if (wasForgotten(db, next, visibilitiesOf(writer)))
     throw new MemoryError(FORGOTTEN);
@@ -483,11 +508,8 @@ function saveUnseen(db: Db, writer: Assistant, memory: Place & { text: string })
   if (own.length >= MAX_PER_ASSISTANT) return;
   if (known.some(saysTheSame(draft))) return;
   if (wasForgotten(db, draft, ["private", "shared"])) return;
-  if (known.some(inSlot(draft))) {
+  if (known.some(inSlot(draft)))
     draft = { ...draft, entry_name: null, text: `${draft.entry_name}: ${draft.text}` };
-    if (known.some(saysTheSame(draft))) return;
-    if (wasForgotten(db, draft, ["private", "shared"])) return;
-  }
   insert(db, draft, writer.slug);
 }
 

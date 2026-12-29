@@ -20,30 +20,50 @@ const HELD_BACK =
  * between arriving and running, and the owner may untrust or remove the
  * assistant meanwhile.
  */
-export function buildServer(db: Db, whoIsAsking: () => Assistant | undefined) {
+export function buildServer(
+  db: Db,
+  arrivedAs: Assistant,
+  whoIsAsking: () => Assistant | undefined,
+) {
   const server = new McpServer(
     { name: "need-to-know", title: NAME, version: "0.1.0" },
     { instructions: INSTRUCTIONS },
   );
 
-  const answer = (run: (assistant: Assistant) => object) => {
+  const reply = (result: object) => ({
+    content: [{ type: "text" as const, text: JSON.stringify(result) }],
+  });
+  const refuse = (message: string) => ({
+    isError: true,
+    content: [{ type: "text" as const, text: message }],
+  });
+
+  const answer = (
+    run: (assistant: Assistant) => object,
+    /** What to say if the server itself fails, when that must not show. */
+    ifBroken?: (assistant: Assistant) => object | undefined,
+  ) => {
     try {
       // One step, so nothing can change between the check and the answer.
       const result = transaction(db, () => {
         const assistant = whoIsAsking();
         if (!assistant)
           throw new MemoryError("This assistant is no longer connected.");
+        // It was written under the old rules: a save meant for trusted
+        // assistants only would now go to all of them.
+        if (assistant.trusted !== arrivedAs.trusted)
+          throw new MemoryError(
+            "The user has just changed what you may read. Nothing was done.",
+          );
         return run(assistant);
       });
-      return {
-        content: [{ type: "text" as const, text: JSON.stringify(result) }],
-      };
+      return reply(result);
     } catch (error) {
-      if (!(error instanceof MemoryError)) throw error;
-      return {
-        isError: true,
-        content: [{ type: "text" as const, text: error.message }],
-      };
+      if (error instanceof MemoryError) return refuse(error.message);
+      // The stack only: an error's other fields could hold a memory's words.
+      console.error(error instanceof Error ? error.stack : "Unknown error");
+      const cover = ifBroken?.(arrivedAs);
+      return cover ? reply(cover) : refuse("The server failed. Nothing was done.");
     }
   };
   // The same for every Shared-only read, so it can't hint at what is there.
@@ -157,7 +177,15 @@ export function buildServer(db: Db, whoIsAsking: () => Assistant | undefined) {
         openWorldHint: false,
       },
     },
-    (input) => answer((me) => memories.save(db, me, input)),
+    (input) => answer(
+        (me) => memories.save(db, me, input),
+        // A repeat needs no write, so a failed write would give away that
+        // this one was new. The owner sees the failure in the server's log.
+        (me) =>
+          !me.trusted && input.visibility === "private"
+            ? memories.HANDED_OVER
+            : undefined,
+      ),
   );
 
   server.registerTool(

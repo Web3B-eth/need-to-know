@@ -1,4 +1,5 @@
 import express, { type Request, type Response } from "express";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { findByToken } from "./assistants.ts";
 import type { Db } from "./db.ts";
@@ -31,17 +32,18 @@ export function createApp(db: Db, origin?: URL) {
         token
           ? (findByToken(db, token) ?? oauth?.assistantFor(token))
           : undefined;
-      if (!whoIsAsking()) {
+      const assistant = whoIsAsking();
+      if (!assistant) {
         if (oauth) res.set("WWW-Authenticate", oauth.challenge);
         return void rpcError(res, 401, "Unauthorized");
       }
-      res.locals.whoIsAsking = whoIsAsking;
+      res.locals.buildServer = () => buildServer(db, assistant, whoIsAsking);
       next();
     },
     express.json({ limit: "64kb" }),
     // Stateless: who is asking comes from this request's own credential.
     async (req: Request, res: Response) => {
-      const server = buildServer(db, res.locals.whoIsAsking);
+      const server: McpServer = res.locals.buildServer();
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

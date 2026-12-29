@@ -128,7 +128,8 @@ export function transaction<T>(db: Db, run: () => T): T {
     db.exec("COMMIT");
     return result;
   } catch (error) {
-    db.exec("ROLLBACK");
+    // SQLite has already rolled back after some failures, such as a full disk.
+    if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
 }
