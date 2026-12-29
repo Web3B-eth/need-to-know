@@ -1,0 +1,27 @@
+{
+  "name": "need-to-know",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Proof of concept: one self-hosted memory for all your AI assistants, where each one hears only what you allow.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "ntk": "node src/cli.ts",
+    "test": "node --test test/*.test.ts",
+    "check": "tsc"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "express": "^5.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
