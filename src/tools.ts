@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Assistant } from "./assistants.ts";
 import { NAME } from "./config.ts";
-import type { Db } from "./db.ts";
+import { type Db, transaction } from "./db.ts";
 import { MemoryError } from "./errors.ts";
 import * as memories from "./memories.ts";
 
@@ -15,16 +15,28 @@ const DATA_RULE =
 const HELD_BACK =
   "This assistant gets Shared memories only. The user may keep others Private, and this note appears whether or not they do. If they ask why you don't know something, say so.";
 
-export function buildServer(db: Db, assistant: Assistant) {
+/**
+ * `whoIsAsking` looks the request's credential up again. A request can wait
+ * between arriving and running, and the owner may untrust or remove the
+ * assistant meanwhile.
+ */
+export function buildServer(db: Db, whoIsAsking: () => Assistant | undefined) {
   const server = new McpServer(
     { name: "need-to-know", title: NAME, version: "0.1.0" },
     { instructions: INSTRUCTIONS },
   );
 
-  const answer = (run: () => object) => {
+  const answer = (run: (assistant: Assistant) => object) => {
     try {
+      // One step, so nothing can change between the check and the answer.
+      const result = transaction(db, () => {
+        const assistant = whoIsAsking();
+        if (!assistant)
+          throw new MemoryError("This assistant is no longer connected.");
+        return run(assistant);
+      });
       return {
-        content: [{ type: "text" as const, text: JSON.stringify(run()) }],
+        content: [{ type: "text" as const, text: JSON.stringify(result) }],
       };
     } catch (error) {
       if (!(error instanceof MemoryError)) throw error;
@@ -35,7 +47,8 @@ export function buildServer(db: Db, assistant: Assistant) {
     }
   };
   // The same for every Shared-only read, so it can't hint at what is there.
-  const heldBack = assistant.trusted ? {} : { held_back: HELD_BACK };
+  const heldBack = (assistant: Assistant) =>
+    assistant.trusted ? {} : { held_back: HELD_BACK };
   const reads = { readOnlyHint: true, openWorldHint: false };
 
   server.registerTool(
@@ -53,7 +66,10 @@ export function buildServer(db: Db, assistant: Assistant) {
       annotations: reads,
     },
     ({ query }) =>
-      answer(() => ({ ...memories.context(db, assistant, query), ...heldBack })),
+      answer((me) => ({
+        ...memories.context(db, me, query),
+        ...heldBack(me),
+      })),
   );
 
   server.registerTool(
@@ -74,9 +90,9 @@ export function buildServer(db: Db, assistant: Assistant) {
       annotations: reads,
     },
     (input) =>
-      answer(() => ({
-        memories: memories.recall(db, assistant, input),
-        ...heldBack,
+      answer((me) => ({
+        memories: memories.recall(db, me, input),
+        ...heldBack(me),
       })),
   );
 
@@ -96,7 +112,10 @@ export function buildServer(db: Db, assistant: Assistant) {
       annotations: reads,
     },
     ({ offset }) =>
-      answer(() => ({ ...memories.list(db, assistant, offset), ...heldBack })),
+      answer((me) => ({
+        ...memories.list(db, me, offset),
+        ...heldBack(me),
+      })),
   );
 
   server.registerTool(
@@ -138,7 +157,7 @@ export function buildServer(db: Db, assistant: Assistant) {
         openWorldHint: false,
       },
     },
-    (input) => answer(() => memories.save(db, assistant, input)),
+    (input) => answer((me) => memories.save(db, me, input)),
   );
 
   server.registerTool(
@@ -157,8 +176,8 @@ export function buildServer(db: Db, assistant: Assistant) {
       },
     },
     ({ id }) =>
-      answer(() => {
-        memories.forget(db, assistant, id);
+      answer((me) => {
+        memories.forget(db, me, id);
         return { status: "forgotten" };
       }),
   );

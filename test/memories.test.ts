@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { beforeEach, test } from "node:test";
+import { beforeEach, mock, test } from "node:test";
 import { addAssistant, type Assistant, setTrusted, getAssistant } from "../src/assistants.ts";
 import { type Db, openDatabase } from "../src/db.ts";
 import { context, forget, list, owner, recall, save } from "../src/memories.ts";
@@ -49,9 +49,10 @@ test("only a trusted assistant is sent Private memories", () => {
   assert.deepEqual(recall(db, outsider, { query: "penicillin" }), []);
 });
 
-test("a Shared-only assistant can't tell whether Private memories exist", () => {
+test("a Shared-only assistant can't tell whether Private memories exist", (t) => {
   const script = (db: Db, me: Assistant, hidden: { id?: string; gone?: string }) => {
     const shared = owner.add(db, { text: "Plays golf on Sundays", visibility: "shared" });
+    let now = Date.now();
     return [
       () => context(db, me, "golf driver allergic penicillin"),
       () => recall(db, me, { query: "allergic" }),
@@ -68,11 +69,31 @@ test("a Shared-only assistant can't tell whether Private memories exist", () => 
       () => save(db, me, { text: "Used to smoke", visibility: "private" }),
       () => save(db, me, { text: "Used to smoke" }),
       () => save(db, me, { text: "x", replaces: shared.id, visibility: "private" }),
+      // Forgotten as Shared, then saved, edited or restored as Private.
+      ...["Collects stamps", "Collects coins", "Collects maps"].flatMap((text) => [
+        () => save(db, me, { text }),
+        () => save(db, me, { text, visibility: "private" }),
+      ]),
       () => list(db, me),
-    ].map(observe);
+    ].map((step) => {
+      // Both runs keep the same time, so only what is stored can differ.
+      mock.timers.setTime((now += 1000));
+      return observe(step);
+    });
   };
+  mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 0, 1) });
+  t.after(() => mock.timers.reset());
   const without = fresh();
   const withPrivate = fresh();
+  for (const { db } of [without, withPrivate])
+    for (const text of ["Collects stamps", "Collects coins", "Collects maps"])
+      owner.forget(db, owner.add(db, { text, visibility: "shared" }).id);
+  owner.add(withPrivate.db, { text: "Collects stamps", visibility: "private" });
+  const coins = owner.add(withPrivate.db, { text: "Collects things", visibility: "private" });
+  owner.edit(withPrivate.db, coins.id, "Collects coins");
+  const maps = owner.add(withPrivate.db, { text: "Collects maps", visibility: "private" });
+  owner.forget(withPrivate.db, maps.id);
+  owner.restore(withPrivate.db, maps.id);
   const secret = owner.add(withPrivate.db, { text: "Allergic to penicillin", visibility: "private" });
   owner.add(withPrivate.db, { text: "10 degrees", set: "Golf bag", entry: "Driver", visibility: "private" });
   const gone = owner.add(withPrivate.db, { text: "Used to smoke", visibility: "private" });
@@ -83,7 +104,9 @@ test("a Shared-only assistant can't tell whether Private memories exist", () => 
     script(without.db, without.outsider, {}),
   );
   // And it never overwrote the entry it couldn't see.
-  const driver = owner.list(withPrivate.db).filter((m) => m.entry_name === "Driver");
+  const all = owner.list(withPrivate.db);
+  const driver = all.filter((m) => m.entry_name === "Driver");
+  assert.ok(all.some((m) => m.text === "Driver: 8 degrees" && !m.entry_name));
   assert.ok(driver.some((m) => m.text === "10 degrees" && m.visibility === "private"));
 });
 
@@ -111,6 +134,46 @@ test("no assistant can change who a memory is for", () => {
   const again = save(db, trusted, { text: "Seeing a therapist", visibility: "shared" });
   assert.equal(again.status, "already_saved");
   assert.equal(owner.show(db, secret.id).memory.visibility, "private");
+});
+
+test("a trusted assistant's words stay Private unless it says otherwise", () => {
+  const place = { set: "Travel", entry: "Next stop" };
+  const open = add("Oslo", "shared", place);
+  assert.equal(save(db, trusted, { text: "Rehab clinic", ...place }).status, "saved");
+  assert.throws(
+    () => save(db, trusted, { text: "Rehab clinic", replaces: open.id }),
+    /every assistant would read/,
+  );
+  // Not even on purpose, when a Private memory already says it.
+  for (const input of [place, { replaces: open.id }])
+    assert.throws(
+      () => save(db, trusted, { text: "Rehab clinic", visibility: "shared", ...input }),
+      /already says that/,
+    );
+  assert.deepEqual(recall(db, outsider, {}).map((m) => m.memory), ["Travel · Next stop: Oslo"]);
+  save(db, trusted, { text: "Bergen", visibility: "shared", ...place });
+  assert.deepEqual(recall(db, outsider, {}).map((m) => m.memory), ["Travel · Next stop: Bergen"]);
+});
+
+test("a Private handover leaves the entry it lands on usable", () => {
+  const place = { set: "Golf bag", entry: "Driver" };
+  save(db, trusted, { text: "9 degrees", ...place });
+  save(db, outsider, { text: "8 degrees", visibility: "private", ...place });
+  save(db, outsider, { text: "8 degrees", visibility: "private", ...place });
+  assert.equal(owner.list(db).length, 2);
+  assert.equal(save(db, trusted, { text: "10 degrees", ...place }).status, "updated");
+});
+
+test("a memory names whoever wrote its current words", () => {
+  const memory = add("Likes tea", "shared");
+  const writer = () => recall(db, trusted, {})[0]!.saved_by;
+  assert.equal(writer(), "the user");
+  save(db, outsider, { text: "Likes coffee", replaces: memory.id });
+  assert.equal(writer(), "outsider");
+  owner.setVisibility(db, memory.id, "private");
+  owner.forget(db, memory.id);
+  owner.restore(db, memory.id);
+  assert.equal(writer(), "outsider");
 });
 
 test("a named entry is updated in place, and keeps its history", () => {
@@ -146,6 +209,11 @@ test("a forgotten memory stays forgotten until the owner says otherwise", () => 
     assert.throws(() => save(db, outsider, input), /had this forgotten/);
   owner.restore(db, memory!.id);
   assert.equal(recall(db, outsider, {}).length, 1);
+  // A forgotten entry's value is still fine somewhere else.
+  const place = { set: "Golf bag", entry: "Driver" };
+  owner.forget(db, add("9 degrees", "shared", place).id);
+  assert.throws(() => save(db, outsider, { text: "9 degrees", ...place }), /had this forgotten/);
+  assert.equal(save(db, outsider, { text: "9 degrees", ...place, entry: "3 wood" }).status, "saved");
 });
 
 test("purge erases the words but still blocks them", () => {

@@ -22,6 +22,7 @@ export type Memory = {
   visibility: Visibility;
   status: "active" | "forgotten";
   created_by: string;
+  written_by: string;
   created_at: number;
   updated_at: number;
 };
@@ -164,7 +165,7 @@ const view = (memory: Memory) => ({
   id: memory.id,
   memory: describe(memory),
   visibility: memory.visibility,
-  saved_by: memory.created_by === "owner" ? "the user" : memory.created_by,
+  saved_by: memory.written_by === "owner" ? "the user" : memory.written_by,
   updated: new Date(memory.updated_at).toISOString().slice(0, 10),
 });
 
@@ -233,14 +234,15 @@ function insert(
   const id = `m_${randomBytes(5).toString("hex")}`;
   const now = Date.now();
   db.prepare(
-    `INSERT INTO memories (id, text, set_name, entry_name, visibility, created_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO memories (id, text, set_name, entry_name, visibility, created_by, written_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id,
     memory.text,
     memory.set_name,
     memory.entry_name,
     memory.visibility,
+    by,
     by,
     now,
     now,
@@ -257,15 +259,18 @@ function update(
   >,
   by: string,
 ): Memory {
-  const next = { ...find(db, id), ...change };
+  const before = find(db, id);
+  const next = { ...before, ...change };
+  const rewritten = describe(next) !== describe(before);
   db.prepare(
-    `UPDATE memories SET text = ?, set_name = ?, entry_name = ?, visibility = ?, status = ?, updated_at = ? WHERE id = ?`,
+    `UPDATE memories SET text = ?, set_name = ?, entry_name = ?, visibility = ?, status = ?, written_by = ?, updated_at = ? WHERE id = ?`,
   ).run(
     next.text,
     next.set_name,
     next.entry_name,
     next.visibility,
     next.status,
+    rewritten ? by : before.written_by,
     Date.now(),
     id,
   );
@@ -307,12 +312,18 @@ function bury(db: Db, memory: Memory) {
   );
 }
 
-function unbury(db: Db, memory: Place & { text: string }) {
+/**
+ * Only for the memory's own visibility. Lifting the Shared block because of a
+ * Private memory would tell a Shared-only assistant that something changed.
+ */
+function unbury(
+  db: Db,
+  memory: Place & { text: string; visibility: Visibility },
+) {
   const loose = { text: memory.text, set_name: null, entry_name: null };
-  db.prepare(`DELETE FROM tombstones WHERE text_hash IN (?, ?)`).run(
-    fingerprint(memory),
-    fingerprint(loose),
-  );
+  db.prepare(
+    `DELETE FROM tombstones WHERE text_hash IN (?, ?) AND visibility = ?`,
+  ).run(fingerprint(memory), fingerprint(loose), memory.visibility);
 }
 
 export type SaveInput = {
@@ -353,6 +364,12 @@ export function save(db: Db, writer: Assistant, input: SaveInput): SaveResult {
     if (input.replaces) {
       const target = visible.find((memory) => memory.id === input.replaces);
       if (!target) throw new MemoryError(NOT_FOUND);
+      // A trusted assistant writes Private unless told otherwise, so it has
+      // to mean it before new words reach every assistant.
+      if (writer.trusted && target.visibility === "shared" && !input.visibility)
+        throw new MemoryError(
+          "That memory is Shared, so every assistant would read the change. If the user is fine with that, send it again with visibility: shared.",
+        );
       return change(db, writer, target, visible, {
         text,
         ...(place.set_name ? place : pickPlace(target)),
@@ -360,12 +377,11 @@ export function save(db: Db, writer: Assistant, input: SaveInput): SaveResult {
       });
     }
 
-    // A taken slot is updated, in the visibility asked for or the one it has.
+    const visibility =
+      input.visibility ?? (writer.trusted ? "private" : "shared");
+    // A taken slot is updated, but only one with the same visibility.
     const slot = visible.filter(inSlot(place));
-    const wanted = input.visibility;
-    const target =
-      slot.find((memory) => memory.visibility === (wanted ?? "private")) ??
-      (wanted ? undefined : slot[0]);
+    const target = slot.find((memory) => memory.visibility === visibility);
     if (target)
       return change(db, writer, target, visible, {
         text,
@@ -373,7 +389,6 @@ export function save(db: Db, writer: Assistant, input: SaveInput): SaveResult {
         visibility: target.visibility,
       });
 
-    const visibility = wanted ?? (writer.trusted ? "private" : "shared");
     const draft = { text, ...place, visibility };
     const repeat = visible.find(saysTheSame(draft));
     if (repeat) {
@@ -398,7 +413,15 @@ export function save(db: Db, writer: Assistant, input: SaveInput): SaveResult {
       );
     const saved = insert(db, draft, writer.slug);
     noteReads(db, writer, [saved]);
-    return { status: "saved", memory: view(saved) };
+    return {
+      status: "saved",
+      memory: view(saved),
+      ...(slot[0]
+        ? {
+            note: `Saved apart from ${slot[0].id}, which holds the same entry as a ${slot[0].visibility} memory and wasn't changed.`,
+          }
+        : {}),
+    };
   });
 }
 
@@ -431,6 +454,13 @@ function change(
   );
   if (clash)
     throw new MemoryError(`That entry already exists as ${clash.id}. Change that one.`);
+  const repeat = visible.find(
+    (memory) => memory.id !== target.id && saysTheSame(next)(memory),
+  );
+  if (repeat)
+    throw new MemoryError(
+      `${repeat.id} already says that, so nothing was changed.${repeat.visibility !== target.visibility ? " Only the user can change who a memory is for." : ""}`,
+    );
   if (wasForgotten(db, next, visibilitiesOf(writer)))
     throw new MemoryError(FORGOTTEN);
   const updated = update(db, target.id, next, writer.slug);
@@ -440,11 +470,12 @@ function change(
 
 /**
  * A Shared-only assistant's Private save. A repeat or a forgotten fact is
- * dropped, and a taken slot gets a second memory rather than overwriting one
- * the writer can't see. It hears the same answer each time.
+ * dropped. If the slot is taken, this is kept beside it as an unnamed memory
+ * of the set: the writer can't see what it would be replacing. It hears the
+ * same answer each time.
  */
 function saveUnseen(db: Db, writer: Assistant, memory: Place & { text: string }) {
-  const draft = { ...memory, visibility: "private" as const };
+  let draft = { ...memory, visibility: "private" as const };
   const known = db
     .prepare(`SELECT * FROM memories WHERE status = 'active' AND visibility = 'private'`)
     .all() as Memory[];
@@ -452,6 +483,11 @@ function saveUnseen(db: Db, writer: Assistant, memory: Place & { text: string })
   if (own.length >= MAX_PER_ASSISTANT) return;
   if (known.some(saysTheSame(draft))) return;
   if (wasForgotten(db, draft, ["private", "shared"])) return;
+  if (known.some(inSlot(draft))) {
+    draft = { ...draft, entry_name: null, text: `${draft.entry_name}: ${draft.text}` };
+    if (known.some(saysTheSame(draft))) return;
+    if (wasForgotten(db, draft, ["private", "shared"])) return;
+  }
   insert(db, draft, writer.slug);
 }
 
@@ -508,6 +544,7 @@ export const owner = {
       assertActive(memory);
       if (memory.visibility === visibility) return memory;
       assertFree(db, { ...memory, visibility }, id);
+      unbury(db, { ...memory, visibility });
       return update(db, id, { visibility }, "owner");
     });
   },

@@ -27,19 +27,21 @@ export function createApp(db: Db, origin?: URL) {
     "/mcp",
     (req, res, next) => {
       const token = /^Bearer (\S+)$/i.exec(req.get("authorization") ?? "")?.[1];
-      const assistant =
-        token && (findByToken(db, token) ?? oauth?.assistantFor(token));
-      if (!assistant) {
+      const whoIsAsking = () =>
+        token
+          ? (findByToken(db, token) ?? oauth?.assistantFor(token))
+          : undefined;
+      if (!whoIsAsking()) {
         if (oauth) res.set("WWW-Authenticate", oauth.challenge);
         return void rpcError(res, 401, "Unauthorized");
       }
-      res.locals.assistant = assistant;
+      res.locals.whoIsAsking = whoIsAsking;
       next();
     },
     express.json({ limit: "64kb" }),
     // Stateless: who is asking comes from this request's own credential.
     async (req: Request, res: Response) => {
-      const server = buildServer(db, res.locals.assistant);
+      const server = buildServer(db, res.locals.whoIsAsking);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,

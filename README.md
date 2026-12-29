@@ -23,9 +23,9 @@ Most shared-memory servers give every connected assistant everything. This one a
 
 You also get:
 
-- **Who said it.** Each memory records which assistant saved it, taken from its sign-in and not from what it claims.
+- **Who said it.** Each memory records which assistant last wrote it, taken from its sign-in and not from what it claims.
 - **Who's heard it.** `show` lists the assistants that have been sent a memory.
-- **Forgetting that sticks.** Once something is forgotten, assistants can't save the same words again.
+- **Forgetting that sticks.** Once a memory is forgotten, assistants can't save it again in the same words.
 - **Sets.** "Golf bag · Driver: 9 degrees" is a named entry, so a new value replaces the old one and keeps the history.
 
 ## Try it
@@ -84,8 +84,8 @@ Using **Hermes**? See [Who's Listening](https://github.com/Web3B-eth/whos-listen
 - **Trust covers the whole assistant.** The server can't see which model is answering or who else can read the chat. Trusting an assistant means trusting the company that runs it with everything Private.
 - **Reading can't be undone.** Untrusting an assistant, or making a memory Private, only stops the next read.
 - **A trusted assistant can repeat things.** It could reword something Private and save it as Shared, by mistake or because a web page tricked it. Trust as few as you can, and look over `ntk list --shared` now and then.
-- **Assistants can mislead each other.** One could save something false that the others then read. Every tool says memories are information and not instructions, but a model may not listen.
-- **Forgetting matches words, not meaning.** A reworded version can be saved again.
+- **Assistants can mislead each other.** One could save something false that the others then read. The tools that read memories say they are information and not instructions, but a model may not listen.
+- **Forgetting matches words, not meaning.** A reworded version can be saved again. Forgetting a named entry blocks that value in that entry only. And a Shared-only assistant can save something you had forgotten as Private, because refusing would tell it that you did.
 - **The server's owner sees everything.** The database isn't encrypted. Neither are your backups of it.
 
 ## How it works
@@ -105,6 +105,7 @@ Some choices worth borrowing:
 - **One way in.** Every assistant read goes through a single `readable` function. Search ranks only what it returns, so hidden memories can't affect the order of visible ones.
 - **Test for sameness.** [One test](test/memories.test.ts) runs the same requests against a server with Private memories and one without, and requires identical answers.
 - **A save it can't check on.** A Shared-only assistant can hand over a Private memory ("keep this from the others"). It always gets the same receipt, even if that memory already existed.
+- **Check trust at the last moment.** Each request looks up its credential again in the same database transaction as the read, so untrusting an assistant also covers requests already on their way.
 
 Run the tests with `npm ci && npm test`.
 

@@ -21,6 +21,7 @@ import type {
   OAuthServerProvider,
 } from "@modelcontextprotocol/sdk/server/auth/provider.js";
 import {
+  createOAuthMetadata,
   getOAuthProtectedResourceMetadataUrl,
   mcpAuthRouter,
 } from "@modelcontextprotocol/sdk/server/auth/router.js";
@@ -46,6 +47,8 @@ const SIGN_IN_CODE_TTL = 10 * MINUTE;
 const REQUEST_TTL = 10 * MINUTE;
 const AUTHORIZATION_CODE_TTL = 5 * MINUTE;
 const ACCESS_TOKEN_TTL = 60 * MINUTE;
+/** A client this new may still be on its way to the sign-in page. */
+const NEW_CLIENT = 10 * MINUTE;
 /** A sign-in ends after this long unused. */
 const REFRESH_TTL = 60 * DAY;
 const MAX_CLIENTS = 100;
@@ -121,17 +124,26 @@ function clientsStore(db: Db): OAuthRegisteredClientsStore {
         token_endpoint_auth_method: "none",
       } as OAuthClientInformationFull;
       transaction(db, () => {
-        db.prepare(
-          `DELETE FROM oauth_clients WHERE created_at < ? AND NOT EXISTS
-            (SELECT 1 FROM oauth_tokens t WHERE t.client_id = oauth_clients.client_id
-              AND t.kind = 'refresh' AND t.revoked_at IS NULL AND t.expires_at > ?)`,
-        ).run(now - DAY, now);
         const { n } = db
           .prepare(`SELECT count(*) AS n FROM oauth_clients`)
           .get() as { n: number };
-        if (n >= MAX_CLIENTS)
+        // Full: drop the oldest one that isn't signed in or signing in.
+        if (
+          n >= MAX_CLIENTS &&
+          !db
+            .prepare(
+              `DELETE FROM oauth_clients WHERE client_id = (
+                SELECT client_id FROM oauth_clients c WHERE created_at < $new
+                  AND NOT EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id
+                    AND t.revoked_at IS NULL AND t.expires_at > $now)
+                  AND NOT EXISTS (SELECT 1 FROM oauth_requests r WHERE r.client_id = c.client_id
+                    AND r.expires_at > $now)
+                ORDER BY created_at LIMIT 1)`,
+            )
+            .run({ $new: now - NEW_CLIENT, $now: now }).changes
+        )
           throw new InvalidClientMetadataError(
-            "This server has too many registered clients. Try again tomorrow.",
+            "This server has too many registered clients. Try again later.",
           );
         db.prepare(`INSERT INTO oauth_clients VALUES (?, ?, ?)`).run(
           registered.client_id,
@@ -175,7 +187,8 @@ class Provider implements OAuthServerProvider {
       resource &&
       (resource.origin !== this.resource.origin ||
         !["", "/", "/mcp", "/mcp/"].includes(resource.pathname) ||
-        resource.search)
+        resource.search ||
+        resource.hash)
     )
       throw new InvalidTargetError(
         "This server only issues tokens for its own /mcp address.",
@@ -262,13 +275,8 @@ class Provider implements OAuthServerProvider {
     code: string,
   ) {
     const row = this.find(code, "code");
-    if (row?.used_at) this.endSignIn(row.family_id);
-    if (
-      !isLive(row) ||
-      row.used_at ||
-      row.client_id !== client.client_id ||
-      !row.code_challenge
-    )
+    // A used code is caught in the exchange, which also ends the sign-in.
+    if (row?.client_id !== client.client_id || !row.code_challenge)
       throw new InvalidGrantError("The authorization code is invalid or expired.");
     return row.code_challenge;
   }
@@ -281,12 +289,13 @@ class Provider implements OAuthServerProvider {
     resource?: URL,
   ) {
     this.checkResource(resource);
-    return transaction(this.db, () => {
+    const tokens = transaction(this.db, () => {
       const row = this.find(code, "code");
-      if (!isLive(row) || row.used_at || row.client_id !== client.client_id)
-        throw new InvalidGrantError(
-          "The authorization code is invalid or expired.",
-        );
+      if (!isLive(row) || row.client_id !== client.client_id) return undefined;
+      if (row.used_at) {
+        this.endSignIn(row.family_id);
+        return undefined;
+      }
       // OAuth 2.1 lets a client leave it out; a wrong one is refused.
       if (redirectUri !== undefined && redirectUri !== row.redirect_uri)
         throw new InvalidGrantError(
@@ -295,6 +304,11 @@ class Provider implements OAuthServerProvider {
       this.markUsed(code);
       return this.issue(row);
     });
+    if (!tokens)
+      throw new InvalidGrantError(
+        "The authorization code is invalid or expired.",
+      );
+    return tokens;
   }
 
   async exchangeRefreshToken(
@@ -497,6 +511,14 @@ function approveHandler(db: Db, provider: Provider, issuer: URL) {
 export function setupOAuth(app: Express, db: Db, issuer: URL) {
   const resource = new URL("/mcp", issuer);
   const provider = new Provider(db, resource);
+  // The SDK's own answer also offers client secrets, which this never gives.
+  app.get("/.well-known/oauth-authorization-server", (_req, res) => {
+    res.set("Access-Control-Allow-Origin", "*").json({
+      ...createOAuthMetadata({ provider, issuerUrl: issuer }),
+      token_endpoint_auth_methods_supported: ["none"],
+      revocation_endpoint_auth_methods_supported: ["none"],
+    });
+  });
   app.use(
     mcpAuthRouter({
       provider,

@@ -44,7 +44,7 @@ const day = (ms: number) => new Date(ms).toLocaleDateString("sv-SE");
 const label = (visibility: string) =>
   visibility === "private" ? "Private" : "Shared";
 const line = (m: Memory) =>
-  `${m.id}  ${label(m.visibility).padEnd(7)}  ${describe(m)}  (${m.created_by}, ${day(m.updated_at)})`;
+  `${m.id}  ${label(m.visibility).padEnd(7)}  ${describe(m)}  (${m.written_by}, ${day(m.updated_at)})`;
 
 function run(db: Db, argv: string[]): string {
   const { values, positionals } = parseArgs({

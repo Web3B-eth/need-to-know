@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS memories (
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'forgotten')),
   -- 'owner' or an assistant's slug, from its sign-in and never its arguments.
   created_by TEXT NOT NULL,
+  -- Whose words these are now, which changes when someone rewrites them.
+  written_by TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 ) STRICT;
@@ -114,8 +116,12 @@ export function openDatabase(path: string): Db {
   return db;
 }
 
-/** Takes the write lock first, so a check and the write after it are one step. */
+/**
+ * Takes the write lock first, so a check and the write after it are one step.
+ * Inside another transaction, it is part of that one.
+ */
 export function transaction<T>(db: Db, run: () => T): T {
+  if (db.isTransaction) return run();
   db.exec("BEGIN IMMEDIATE");
   try {
     const result = run();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, connect as openSocket } from "node:net";
 import { after, before, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -171,6 +171,38 @@ test("two assistants share a memory, and only the trusted one hears Private", as
   await assert.rejects(b.call("list_memories"));
 });
 
+test("untrusting an assistant covers a request already on its way", async () => {
+  const slug = addAssistant(db, "Slow").slug;
+  setTrusted(db, slug, true);
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "tools/call",
+    params: { name: "list_memories", arguments: {} },
+  });
+  const send = async (whileWaiting: () => void) => {
+    const socket = openSocket(Number(new URL(base).port), "127.0.0.1");
+    let answer = "";
+    socket.on("data", (data) => (answer += data));
+    const closed = new Promise((done) => socket.on("close", done));
+    const arrived = new Promise((done) => server.once("request", done));
+    socket.write(
+      `POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer ${createToken(db, slug)}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${body.length}\r\n\r\n`,
+    );
+    // Its credential has been checked, and its body hasn't come yet.
+    await arrived;
+    whileWaiting();
+    socket.write(body);
+    await closed;
+    return answer;
+  };
+  assert.match(await send(() => {}), /penicillin/);
+  assert.doesNotMatch(await send(() => setTrusted(db, slug, false)), /penicillin/);
+  setTrusted(db, slug, true);
+  const removed = await send(() => removeAssistant(db, slug));
+  assert.match(removed, /no longer connected/);
+});
+
 test("the sign-in page can't be scripted or framed", async () => {
   const { page, html } = await openSignIn();
   assert.ok(!html.includes("<b>"));
@@ -200,6 +232,41 @@ test("an authorization code works once, and a replay ends the sign-in", async ()
   assert.equal(await status(access_token), 200);
   assert.equal((await exchange()).status, 400);
   assert.equal(await status(access_token), 401);
+});
+
+test("two exchanges at once: one wins, then the sign-in ends", async () => {
+  const { exchange } = await signIn(addAssistant(db, "Raced").slug);
+  const both = await Promise.all([exchange(), exchange()]);
+  assert.deepEqual(both.map((r) => r.status).sort(), [200, 400]);
+  const { access_token } = (await both.find((r) => r.ok)!.json()) as Tokens;
+  assert.equal(await status(access_token), 401);
+});
+
+test("a full client list makes room without breaking a sign-in", async () => {
+  const slug = addAssistant(db, "Patient").slug;
+  const waiting = await openSignIn();
+  // The oldest of all, so only its open sign-in page can save it.
+  db.prepare(`UPDATE oauth_clients SET created_at = 1 WHERE client_id = ?`).run(
+    waiting.client_id,
+  );
+  const filler = db.prepare(`INSERT INTO oauth_clients VALUES (?, '{}', ?)`);
+  for (let i = 0; i < 100; i++) filler.run(`filler-${i}`, 2);
+  await openSignIn();
+  const approved = await form("/oauth/approve", {
+    request: waiting.request,
+    code: createSignInCode(db, slug),
+    action: "approve",
+  });
+  assert.equal(approved.status, 302);
+  db.prepare(`DELETE FROM oauth_clients WHERE client_id LIKE 'filler-%'`).run();
+});
+
+test("discovery offers only what registration gives", async () => {
+  const metadata = (await (
+    await fetch(`${base}/.well-known/oauth-authorization-server`)
+  ).json()) as Record<string, unknown>;
+  assert.deepEqual(metadata.token_endpoint_auth_methods_supported, ["none"]);
+  assert.deepEqual(metadata.code_challenge_methods_supported, ["S256"]);
 });
 
 test("removing an assistant ends its sign-in", async () => {
